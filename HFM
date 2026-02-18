@@ -1,0 +1,642 @@
+//+------------------------------------------------------------------+
+//|                                          HFM_Momentum_Breakout  |
+//|                                              Version 1.0        |
+//|                                    Designed for HFM (HotForex)  |
+//+------------------------------------------------------------------+
+
+#property copyright "HFM Signal Bot"
+#property version   "1.00"
+#property strict
+
+//+------------------------------------------------------------------+
+//| Input Parameters (Customizable in MT4)                          |
+//+------------------------------------------------------------------+
+
+// --- Trading Settings ---
+input string   TradingSettings = "----- TRADING SETTINGS -----";
+input double   RiskPercent = 1.0;              // Risk per trade (%)
+input int      MaxConcurrentTrades = 2;         // Max simultaneous trades
+input double   MaxDailyLossPercent = 3.0;       // Max daily loss (%)
+input bool     UseNewsFilter = true;             // Filter news events
+input int      NewsMinutesBefore = 5;            // Minutes before news to avoid
+input int      NewsMinutesAfter = 5;             // Minutes after news to avoid
+
+// --- Strategy Settings ---
+input string   StrategySettings = "----- STRATEGY SETTINGS -----";
+input int      TrendEMA = 200;                   // Trend EMA (H1)
+input int      RsiPeriod = 14;                    // RSI Period
+input int      MacdFast = 12;                      // MACD Fast EMA
+input int      MacdSlow = 26;                      // MACD Slow EMA
+input int      MacdSignal = 9;                     // MACD Signal
+input int      BollingerPeriod = 20;               // Bollinger Bands Period
+input double   BollingerDeviation = 2.0;           // Bollinger Deviation
+input int      FractalPeriod = 5;                  // Fractal Period
+
+// --- Risk Management ---
+input string   RiskSettings = "----- RISK SETTINGS -----";
+input int      StopLossPips = 15;                  // Fixed SL (pips)
+input double   RiskRewardRatio = 2.0;               // Target R:R
+input int      Slippage = 3;                        // Max slippage (pips)
+
+// --- Time Settings ---
+input string   TimeSettings = "----- TIME SETTINGS -----";
+input int      StartHourLondon = 8;                  // London start (GMT)
+input int      EndHourLondon = 12;                   // London end (GMT)
+input int      StartHourNY = 13;                      // NY start (GMT)
+input int      EndHourNY = 17;                        // NY end (GMT)
+input bool     MondayTrading = true;                  // Trade on Monday
+input bool     TuesdayTrading = true;                 // Trade on Tuesday
+input bool     WednesdayTrading = true;               // Trade on Wednesday
+input bool     ThursdayTrading = true;                // Trade on Thursday
+input bool     FridayTrading = true;                   // Trade on Friday
+input int      CloseHour = 20;                        // Close all trades hour
+
+// --- Currency Pairs ---
+input string   PairSettings = "----- PAIR SETTINGS -----";
+input bool     TradeEURUSD = true;                    // Trade EUR/USD
+input bool     TradeGBPUSD = true;                     // Trade GBP/USD
+input bool     TradeUSDJPY = true;                     // Trade USD/JPY
+input bool     TradeAUDUSD = true;                     // Trade AUD/USD
+input bool     TradeUSDCAD = true;                     // Trade USD/CAD
+
+//+------------------------------------------------------------------+
+//| Global Variables                                                |
+//+------------------------------------------------------------------+
+
+datetime LastBarTime = 0;
+double InitialAccountBalance;
+double CurrentDailyProfit;
+int TradesToday;
+datetime LastTradeDate;
+string TradingPairs[];
+int NewsHours[] = {13,30, 14,30, 15,30}; // Example news times (GMT)
+
+//+------------------------------------------------------------------+
+//| Expert Initialization Function                                  |
+//+------------------------------------------------------------------+
+
+int OnInit()
+{
+   // Set trading pairs array
+   int pairCount = 0;
+   if(TradeEURUSD) pairCount++;
+   if(TradeGBPUSD) pairCount++;
+   if(TradeUSDJPY) pairCount++;
+   if(TradeAUDUSD) pairCount++;
+   if(TradeUSDCAD) pairCount++;
+   
+   ArrayResize(TradingPairs, pairCount);
+   int index = 0;
+   if(TradeEURUSD) { TradingPairs[index] = "EURUSD"; index++; }
+   if(TradeGBPUSD) { TradingPairs[index] = "GBPUSD"; index++; }
+   if(TradeUSDJPY) { TradingPairs[index] = "USDJPY"; index++; }
+   if(TradeAUDUSD) { TradingPairs[index] = "AUDUSD"; index++; }
+   if(TradeUSDCAD) { TradingPairs[index] = "USDCAD"; index++; }
+   
+   InitialAccountBalance = AccountBalance();
+   CurrentDailyProfit = 0;
+   TradesToday = 0;
+   LastTradeDate = TimeCurrent();
+   
+   Print("HFM Momentum Breakout EA initialized successfully");
+   Print("Trading ", pairCount, " pairs with ", RiskPercent, "% risk per trade");
+   
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| Expert Deinitialization Function                                |
+//+------------------------------------------------------------------+
+
+void OnDeinit(const int reason)
+{
+   Print("EA deinitialized. Reason: ", reason);
+}
+
+//+------------------------------------------------------------------+
+//| Expert Tick Function                                             |
+//+------------------------------------------------------------------+
+
+void OnTick()
+{
+   // Check for new bar
+   if(LastBarTime == Time[0]) return;
+   LastBarTime = Time[0];
+   
+   // Update daily profit tracking
+   UpdateDailyProfit();
+   
+   // Check daily loss limit
+   if(MathAbs(CurrentDailyProfit) >= MaxDailyLossPercent)
+   {
+      if(CurrentDailyProfit < 0)
+      {
+         Print("Daily loss limit reached. Stopping trading.");
+         CloseAllTrades();
+         return;
+      }
+   }
+   
+   // Check trading time
+   if(!IsTradingTime()) return;
+   
+   // Check if we can open new trades
+   if(CountOpenTrades() >= MaxConcurrentTrades) return;
+   
+   // Check news filter
+   if(UseNewsFilter && IsNewsTime()) 
+   {
+      Print("News time detected - skipping trade");
+      return;
+   }
+   
+   // Check each trading pair
+   for(int i = 0; i < ArraySize(TradingPairs); i++)
+   {
+      string symbol = TradingPairs[i];
+      
+      // Verify symbol exists and is allowed
+      if(!IsSymbolAllowed(symbol)) continue;
+      
+      // Check spread
+      double spread = (Ask - Bid) / Point;
+      if(spread > GetAverageSpread(symbol) * 1.5) continue;
+      
+      // Check for trading signals
+      CheckForSignals(symbol);
+   }
+   
+   // Check if we need to close trades
+   CheckForCloseConditions();
+}
+
+//+------------------------------------------------------------------+
+//| Check for Trading Signals                                       |
+//+------------------------------------------------------------------+
+
+void CheckForSignals(string symbol)
+{
+   // Get data for calculations
+   double h1EMA = GetEMA(symbol, PERIOD_H1, TrendEMA, 1);
+   double h1Close = iClose(symbol, PERIOD_H1, 1);
+   
+   // Get M15 data
+   double prev4HHigh = GetHighest(symbol, PERIOD_H4, 4, MODE_HIGH);
+   double prev4HLow = GetLowest(symbol, PERIOD_H4, 4, MODE_LOW);
+   double rsi = iRSI(symbol, PERIOD_M15, RsiPeriod, PRICE_CLOSE, 1);
+   double macdMain = iMACD(symbol, PERIOD_M15, MacdFast, MacdSlow, MacdSignal, PRICE_CLOSE, MODE_MAIN, 1);
+   double macdSignal = iMACD(symbol, PERIOD_M15, MacdFast, MacdSlow, MacdSignal, PRICE_CLOSE, MODE_SIGNAL, 1);
+   double price = iClose(symbol, PERIOD_M15, 1);
+   
+   // Get Bollinger Bands
+   double bbUpper = iBands(symbol, PERIOD_M15, BollingerPeriod, BollingerDeviation, 0, PRICE_CLOSE, MODE_UPPER, 1);
+   double bbLower = iBands(symbol, PERIOD_M15, BollingerPeriod, BollingerDeviation, 0, PRICE_CLOSE, MODE_LOWER, 1);
+   double bbMiddle = iBands(symbol, PERIOD_M15, BollingerPeriod, BollingerDeviation, 0, PRICE_CLOSE, MODE_MAIN, 1);
+   
+   // BUY Signal
+   if(h1Close > h1EMA && 
+      price > prev4HHigh && 
+      rsi > 40 && rsi < 60 && 
+      macdMain > macdSignal && 
+      macdMain > 0 &&
+      price > bbMiddle)
+   {
+      // Check for 3 consecutive bullish candles
+      if(CheckBullishCandles(symbol, 3))
+      {
+         ExecuteBuyOrder(symbol);
+      }
+   }
+   
+   // SELL Signal
+   if(h1Close < h1EMA && 
+      price < prev4HLow && 
+      rsi > 40 && rsi < 60 && 
+      macdMain < macdSignal && 
+      macdMain < 0 &&
+      price < bbMiddle)
+   {
+      // Check for 3 consecutive bearish candles
+      if(CheckBearishCandles(symbol, 3))
+      {
+         ExecuteSellOrder(symbol);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Execute Buy Order                                               |
+//+------------------------------------------------------------------+
+
+void ExecuteBuyOrder(string symbol)
+{
+   // Calculate lot size based on risk
+   double lotSize = CalculateLotSize(symbol, StopLossPips);
+   
+   // Calculate stop loss and take profit
+   double entryPrice = Ask;
+   double stopLoss = entryPrice - StopLossPips * Point * 10;
+   double takeProfit1 = entryPrice + (StopLossPips * RiskRewardRatio * Point * 10);
+   
+   // Prepare order parameters
+   int ticket = OrderSend(symbol, OP_BUY, lotSize, entryPrice, Slippage, stopLoss, 0, 
+                         "HFM Signal Bot", 0, 0, clrGreen);
+   
+   if(ticket > 0)
+   {
+      Print("BUY order opened: ", symbol, " Lots: ", lotSize, " Entry: ", entryPrice);
+      
+      // Send alert
+      SendAlert("BUY", symbol, entryPrice, stopLoss, takeProfit1, lotSize);
+   }
+   else
+   {
+      Print("BUY order failed. Error: ", GetLastError());
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Execute Sell Order                                              |
+//+------------------------------------------------------------------+
+
+void ExecuteSellOrder(string symbol)
+{
+   // Calculate lot size based on risk
+   double lotSize = CalculateLotSize(symbol, StopLossPips);
+   
+   // Calculate stop loss and take profit
+   double entryPrice = Bid;
+   double stopLoss = entryPrice + StopLossPips * Point * 10;
+   double takeProfit1 = entryPrice - (StopLossPips * RiskRewardRatio * Point * 10);
+   
+   // Prepare order parameters
+   int ticket = OrderSend(symbol, OP_SELL, lotSize, entryPrice, Slippage, stopLoss, 0, 
+                         "HFM Signal Bot", 0, 0, clrRed);
+   
+   if(ticket > 0)
+   {
+      Print("SELL order opened: ", symbol, " Lots: ", lotSize, " Entry: ", entryPrice);
+      
+      // Send alert
+      SendAlert("SELL", symbol, entryPrice, stopLoss, takeProfit1, lotSize);
+   }
+   else
+   {
+      Print("SELL order failed. Error: ", GetLastError());
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Calculate Lot Size Based on Risk                                |
+//+------------------------------------------------------------------+
+
+double CalculateLotSize(string symbol, int stopLossPips)
+{
+   double accountBalance = AccountBalance();
+   double riskAmount = accountBalance * (RiskPercent / 100);
+   
+   double tickValue = MarketInfo(symbol, MODE_TICKVALUE);
+   double pipValue = tickValue * 10; // 10 ticks per pip for most pairs
+   
+   double lotSize = riskAmount / (stopLossPips * pipValue);
+   
+   // Round to nearest valid lot size
+   double minLot = MarketInfo(symbol, MODE_MINLOT);
+   double maxLot = MarketInfo(symbol, MODE_MAXLOT);
+   double lotStep = MarketInfo(symbol, MODE_LOTSTEP);
+   
+   lotSize = MathFloor(lotSize / lotStep) * lotStep;
+   lotSize = MathMax(minLot, MathMin(maxLot, lotSize));
+   
+   return lotSize;
+}
+
+//+------------------------------------------------------------------+
+//| Check if it's trading time                                      |
+//+------------------------------------------------------------------+
+
+bool IsTradingTime()
+{
+   datetime currentTime = TimeCurrent();
+   MqlDateTime timeStruct;
+   TimeToStruct(currentTime, timeStruct);
+   
+   // Check day of week
+   if(!MondayTrading && timeStruct.day_of_week == 1) return false;
+   if(!TuesdayTrading && timeStruct.day_of_week == 2) return false;
+   if(!WednesdayTrading && timeStruct.day_of_week == 3) return false;
+   if(!ThursdayTrading && timeStruct.day_of_week == 4) return false;
+   if(!FridayTrading && timeStruct.day_of_week == 5) return false;
+   
+   int currentHour = timeStruct.hour;
+   
+   // Check if within London or NY sessions
+   bool isLondonSession = (currentHour >= StartHourLondon && currentHour < EndHourLondon);
+   bool isNYSession = (currentHour >= StartHourNY && currentHour < EndHourNY);
+   
+   return (isLondonSession || isNYSession);
+}
+
+//+------------------------------------------------------------------+
+//| Check if it's news time                                         |
+//+------------------------------------------------------------------+
+
+bool IsNewsTime()
+{
+   datetime currentTime = TimeCurrent();
+   MqlDateTime timeStruct;
+   TimeToStruct(currentTime, timeStruct);
+   
+   int currentHour = timeStruct.hour;
+   int currentMinute = timeStruct.min;
+   
+   for(int i = 0; i < ArraySize(NewsHours); i += 2)
+   {
+      int newsHour = NewsHours[i];
+      int newsMinute = NewsHours[i + 1];
+      
+      datetime newsTime = StructToTime(timeStruct);
+      newsTime = newsTime - (currentHour * 3600 + currentMinute * 60) + (newsHour * 3600 + newsMinute * 60);
+      
+      datetime timeDiff = MathAbs(currentTime - newsTime) / 60; // minutes
+      
+      if(timeDiff <= NewsMinutesBefore + NewsMinutesAfter)
+      {
+         return true;
+      }
+   }
+   
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Count open trades                                               |
+//+------------------------------------------------------------------+
+
+int CountOpenTrades()
+{
+   int count = 0;
+   
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if(OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+      {
+         if(OrderSymbol() == Symbol() && OrderMagicNumber() == 0)
+         {
+            count++;
+         }
+      }
+   }
+   
+   return count;
+}
+
+//+------------------------------------------------------------------+
+//| Update daily profit tracking                                    |
+//+------------------------------------------------------------------+
+
+void UpdateDailyProfit()
+{
+   datetime currentTime = TimeCurrent();
+   MqlDateTime currentStruct, lastStruct;
+   
+   TimeToStruct(currentTime, currentStruct);
+   TimeToStruct(LastTradeDate, lastStruct);
+   
+   // Reset daily counters if new day
+   if(currentStruct.day != lastStruct.day || 
+      currentStruct.mon != lastStruct.mon || 
+      currentStruct.year != lastStruct.year)
+   {
+      CurrentDailyProfit = 0;
+      TradesToday = 0;
+      LastTradeDate = currentTime;
+   }
+   
+   // Calculate current daily profit
+   CurrentDailyProfit = ((AccountBalance() - InitialAccountBalance) / InitialAccountBalance) * 100;
+}
+
+//+------------------------------------------------------------------+
+//| Close all trades                                                |
+//+------------------------------------------------------------------+
+
+void CloseAllTrades()
+{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if(OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+      {
+         if(OrderSymbol() == Symbol())
+         {
+            bool closed = false;
+            
+            if(OrderType() == OP_BUY)
+               closed = OrderClose(OrderTicket(), OrderLots(), Bid, Slippage, clrWhite);
+            else if(OrderType() == OP_SELL)
+               closed = OrderClose(OrderTicket(), OrderLots(), Ask, Slippage, clrWhite);
+            
+            if(closed)
+               Print("Closed trade: ", OrderTicket());
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check for closing conditions                                    |
+//+------------------------------------------------------------------+
+
+void CheckForCloseConditions()
+{
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES)) continue;
+      
+      // Check time-based close
+      datetime currentTime = TimeCurrent();
+      MqlDateTime timeStruct;
+      TimeToStruct(currentTime, timeStruct);
+      
+      if(timeStruct.hour >= CloseHour && timeStruct.hour < CloseHour + 1)
+      {
+         CloseOrder(OrderTicket());
+         continue;
+      }
+      
+      // Check for breakeven move
+      if(OrderProfit() > 0)
+      {
+         double breakevenPrice;
+         if(OrderType() == OP_BUY)
+            breakevenPrice = OrderOpenPrice();
+         else
+            breakevenPrice = OrderOpenPrice();
+         
+         // Move SL to breakeven
+         if(!OrderModify(OrderTicket(), OrderOpenPrice(), breakevenPrice, OrderTakeProfit(), 0, clrYellow))
+         {
+            Print("Failed to move to breakeven. Error: ", GetLastError());
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Close specific order                                            |
+//+------------------------------------------------------------------+
+
+void CloseOrder(int ticket)
+{
+   if(OrderSelect(ticket, SELECT_BY_TICKET))
+   {
+      if(OrderType() == OP_BUY)
+         OrderClose(ticket, OrderLots(), Bid, Slippage, clrWhite);
+      else if(OrderType() == OP_SELL)
+         OrderClose(ticket, OrderLots(), Ask, Slippage, clrWhite);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Get EMA value                                           |
+//+------------------------------------------------------------------+
+
+double GetEMA(string symbol, int timeframe, int period, int shift)
+{
+   return iMA(symbol, timeframe, period, 0, MODE_EMA, PRICE_CLOSE, shift);
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Get highest value                                       |
+//+------------------------------------------------------------------+
+
+double GetHighest(string symbol, int timeframe, int bars, int mode)
+{
+   double highest = 0;
+   
+   for(int i = 1; i <= bars; i++)
+   {
+      double value;
+      if(mode == MODE_HIGH)
+         value = iHigh(symbol, timeframe, i);
+      else
+         value = iLow(symbol, timeframe, i);
+      
+      if(value > highest) highest = value;
+   }
+   
+   return highest;
+}
+
+//+------------------------------------------------------------------+
+//| Helper: Get lowest value                                        |
+//+------------------------------------------------------------------+
+
+double GetLowest(string symbol, int timeframe, int bars, int mode)
+{
+   double lowest = DBL_MAX;
+   
+   for(int i = 1; i <= bars; i++)
+   {
+      double value;
+      if(mode == MODE_HIGH)
+         value = iHigh(symbol, timeframe, i);
+      else
+         value = iLow(symbol, timeframe, i);
+      
+      if(value < lowest) lowest = value;
+   }
+   
+   return lowest;
+}
+
+//+------------------------------------------------------------------+
+//| Check for bullish candles                                       |
+//+------------------------------------------------------------------+
+
+bool CheckBullishCandles(string symbol, int count)
+{
+   for(int i = 1; i <= count; i++)
+   {
+      if(iClose(symbol, PERIOD_M15, i) <= iOpen(symbol, PERIOD_M15, i))
+         return false;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Check for bearish candles                                       |
+//+------------------------------------------------------------------+
+
+bool CheckBearishCandles(string symbol, int count)
+{
+   for(int i = 1; i <= count; i++)
+   {
+      if(iClose(symbol, PERIOD_M15, i) >= iOpen(symbol, PERIOD_M15, i))
+         return false;
+   }
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| Get average spread for symbol                                   |
+//+------------------------------------------------------------------+
+
+double GetAverageSpread(string symbol)
+{
+   double totalSpread = 0;
+   int samples = 20;
+   
+   for(int i = 1; i <= samples; i++)
+   {
+      double high = iHigh(symbol, PERIOD_M1, i);
+      double low = iLow(symbol, PERIOD_M1, i);
+      totalSpread += (high - low) / Point;
+   }
+   
+   return totalSpread / samples;
+}
+
+//+------------------------------------------------------------------+
+//| Send alert                                                      |
+//+------------------------------------------------------------------+
+
+void SendAlert(string type, string symbol, double entry, double sl, double tp, double lots)
+{
+   string alertMessage = StringFormat(
+      "🔔 HFM SIGNAL: %s %s\n\n" +
+      "Entry: %.5f\n" +
+      "SL: %.5f\n" +
+      "TP: %.5f\n" +
+      "Lots: %.2f\n" +
+      "R:R: 1:%.1f",
+      type, symbol, entry, sl, tp, lots, RiskRewardRatio
+   );
+   
+   Alert(alertMessage);
+   Print(alertMessage);
+   
+   // Optional: Send email
+   if(IsTesting() == false)
+   {
+      SendMail("HFM Signal Alert", alertMessage);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check if symbol is allowed                                      |
+//+------------------------------------------------------------------+
+
+bool IsSymbolAllowed(string symbol)
+{
+   if(Symbol() == symbol) return true;
+   
+   // Check if symbol exists in MarketWatch
+   for(int i = 0; i < SymbolsTotal(true); i++)
+   {
+      if(SymbolName(i, true) == symbol)
+         return true;
+   }
+   
+   return false;
+}
